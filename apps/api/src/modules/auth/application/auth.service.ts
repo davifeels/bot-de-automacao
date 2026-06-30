@@ -1,5 +1,5 @@
 import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
-import * as bcrypt from 'bcrypt';
+import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '@infra/prisma/prisma.service';
 import { TokenService, TokenPair } from './token.service';
 import { RegisterDto } from './dto/register.dto';
