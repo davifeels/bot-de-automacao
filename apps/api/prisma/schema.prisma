@@ -1,0 +1,535 @@
+// Assistente WhatsApp IA — Prisma Schema
+// Estratégia multi-tenant: toda tabela de domínio carrega companyId.
+// Row Level Security é aplicada via migration SQL complementar (ver migrations/_rls.sql).
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────
+// CORE / TENANCY
+// ─────────────────────────────────────────────
+
+enum PlanTier {
+  FREE
+  PERSONAL
+  PROFESSIONAL
+  BUSINESS
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+}
+
+model Company {
+  id        String   @id @default(uuid())
+  name      String
+  document  String?  // CNPJ/CPF
+  timezone  String   @default("America/Sao_Paulo")
+  locale    String   @default("pt-BR")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users            User[]
+  whatsappNumbers  WhatsappNumber[]
+  subscription     Subscription?
+  auditLogs        AuditLog[]
+  automationRules  AutomationRule[]
+  financeCategories FinanceCategory[]
+  categories       Category[]
+
+  @@map("companies")
+}
+
+model Subscription {
+  id              String              @id @default(uuid())
+  companyId       String              @unique
+  company         Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  plan            PlanTier            @default(FREE)
+  status          SubscriptionStatus  @default(TRIALING)
+  currentPeriodEnd DateTime?
+  externalCustomerId String?          // id no provedor de billing (Stripe/Pagar.me)
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@map("subscriptions")
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  OPERATOR
+  VIEWER
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  BLOCKED
+}
+
+model User {
+  id          String     @id @default(uuid())
+  companyId   String
+  company     Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  phoneNumber String     // E.164
+  name        String?
+  email       String?
+  passwordHash String?   // só preenchido para acesso ao painel web
+  role        UserRole   @default(OPERATOR)
+  status      UserStatus @default(ACTIVE)
+  timezone    String     @default("America/Sao_Paulo")
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  refreshTokens  RefreshToken[]
+  events         Event[]
+  tasks          Task[]
+  notes          Note[]
+  transactions   Transaction[]
+  budgetGoals    BudgetGoal[]
+  clients        Client[]
+  messages       ConversationMessage[]
+  stickerPacks   StickerPack[]
+  transcriptions Transcription[]
+
+  @@unique([companyId, phoneNumber])
+  @@index([companyId, email])
+  @@map("users")
+}
+
+model RefreshToken {
+  id          String   @id @default(uuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash   String   @unique // SHA-256 do token opaco
+  replacedBy  String?
+  revokedAt   DateTime?
+  expiresAt   DateTime
+  createdByIp String?
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  companyId  String
+  company    Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  actorId    String?  // userId ou null para "system"
+  action     String   // ex: "user.login", "transaction.delete"
+  entityType String
+  entityId   String?
+  metadata   Json?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([companyId, createdAt])
+  @@map("audit_logs")
+}
+
+model Category {
+  id        String   @id @default(uuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String
+  icon      String?
+  color     String?
+
+  events Event[]
+  tasks  Task[]
+
+  @@unique([companyId, name])
+  @@map("categories")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: WHATSAPP / MENSAGERIA
+// ─────────────────────────────────────────────
+
+enum WhatsappProviderType {
+  META_CLOUD_API
+  TWILIO
+  BAILEYS
+}
+
+model WhatsappNumber {
+  id            String               @id @default(uuid())
+  companyId     String
+  company       Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  phoneNumberId String               @unique // id do número na Cloud API
+  displayNumber String
+  provider      WhatsappProviderType @default(META_CLOUD_API)
+  accessToken   String               // criptografado em repouso (AES-256-GCM)
+  isActive      Boolean              @default(true)
+  createdAt     DateTime             @default(now())
+
+  messages ConversationMessage[]
+
+  @@map("whatsapp_numbers")
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  VIDEO
+  AUDIO
+  DOCUMENT
+  LOCATION
+  CONTACT
+  STICKER
+  TEMPLATE
+}
+
+model ConversationMessage {
+  id               String           @id @default(uuid())
+  userId           String
+  user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  whatsappNumberId String
+  whatsappNumber   WhatsappNumber   @relation(fields: [whatsappNumberId], references: [id])
+  direction        MessageDirection
+  type             MessageType
+  body             String?
+  mediaAssetId     String?          @unique
+  mediaAsset       MediaAsset?      @relation(fields: [mediaAssetId], references: [id])
+  externalMessageId String          @unique // idempotência
+  intent           String?          // intenção classificada pelo NLU
+  createdAt        DateTime         @default(now())
+
+  @@index([userId, createdAt])
+  @@map("conversation_messages")
+}
+
+enum MediaAssetType {
+  IMAGE
+  VIDEO
+  AUDIO
+  DOCUMENT
+  STICKER
+}
+
+model MediaAsset {
+  id          String          @id @default(uuid())
+  type        MediaAssetType
+  s3Key       String
+  mimeType    String
+  sizeBytes   Int
+  durationSec Int?            // para áudio/vídeo
+  createdAt   DateTime        @default(now())
+  expiresAt   DateTime?       // lifecycle de retenção
+
+  conversationMessage ConversationMessage?
+  transcription       Transcription?
+  stickers             Sticker[]
+
+  @@map("media_assets")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: AGENDA / LEMBRETES
+// ─────────────────────────────────────────────
+
+model Event {
+  id          String    @id @default(uuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  location    String?
+  startAt     DateTime
+  endAt       DateTime?
+  categoryId  String?
+  category    Category? @relation(fields: [categoryId], references: [id])
+  recurrenceRule String? // RFC5545 RRULE (ex: "academia todos os dias")
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  reminders Reminder[]
+
+  @@index([userId, startAt])
+  @@map("events")
+}
+
+enum ReminderStatus {
+  PENDING
+  SENT
+  CANCELED
+}
+
+model Reminder {
+  id        String         @id @default(uuid())
+  eventId   String
+  event     Event          @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  remindAt  DateTime
+  offsetMin Int            // minutos antes do evento (5, 15, 30, 60, 1440...)
+  status    ReminderStatus @default(PENDING)
+  createdAt DateTime       @default(now())
+
+  @@index([remindAt, status])
+  @@map("reminders")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: TAREFAS
+// ─────────────────────────────────────────────
+
+enum TaskPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum TaskStatus {
+  OPEN
+  DONE
+  CANCELED
+}
+
+model Task {
+  id          String       @id @default(uuid())
+  userId      String
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  priority    TaskPriority @default(MEDIUM)
+  status      TaskStatus   @default(OPEN)
+  dueAt       DateTime?
+  categoryId  String?
+  category    Category?    @relation(fields: [categoryId], references: [id])
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  @@index([userId, status, priority])
+  @@map("tasks")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: FINANÇAS
+// ─────────────────────────────────────────────
+
+enum TransactionType {
+  INCOME
+  EXPENSE
+}
+
+model FinanceCategory {
+  id        String   @id @default(uuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String
+  type      TransactionType
+  icon      String?
+
+  transactions Transaction[]
+
+  @@unique([companyId, name, type])
+  @@map("finance_categories")
+}
+
+model Transaction {
+  id              String          @id @default(uuid())
+  userId          String
+  user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type            TransactionType
+  amountCents     Int             // valores monetários sempre em centavos (evita ponto flutuante)
+  description     String
+  categoryId      String?
+  category        FinanceCategory? @relation(fields: [categoryId], references: [id])
+  occurredAt      DateTime
+  installments     Int?            // parcelamento: total de parcelas
+  installmentNum   Int?            // número desta parcela
+  createdAt       DateTime        @default(now())
+
+  @@index([userId, occurredAt])
+  @@map("transactions")
+}
+
+model BudgetGoal {
+  id            String   @id @default(uuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name          String
+  targetCents   Int
+  currentCents  Int      @default(0)
+  deadline      DateTime?
+  createdAt     DateTime @default(now())
+
+  @@map("budget_goals")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: TRANSCRIÇÃO
+// ─────────────────────────────────────────────
+
+enum TranscriptionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model Transcription {
+  id           String              @id @default(uuid())
+  userId       String
+  user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  mediaAssetId String              @unique
+  mediaAsset   MediaAsset          @relation(fields: [mediaAssetId], references: [id])
+  status       TranscriptionStatus @default(PENDING)
+  text         String?
+  summary      String?
+  topics       String[]            @default([])
+  extractedTasks Json?             // tarefas sugeridas extraídas do áudio
+  createdAt    DateTime            @default(now())
+  completedAt  DateTime?
+
+  @@map("transcriptions")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: NOTAS
+// ─────────────────────────────────────────────
+
+model Note {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  content   String
+  tags      String[] @default([])
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@map("notes")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: CRM
+// ─────────────────────────────────────────────
+
+model Client {
+  id          String   @id @default(uuid())
+  userId      String   // dono do relacionamento (operador/vendedor)
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name        String
+  phoneNumber String?
+  email       String?
+  companyName String?
+  notes       String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  interactions ClientInteraction[]
+
+  @@index([userId, phoneNumber])
+  @@map("clients")
+}
+
+enum InteractionType {
+  NOTE
+  FOLLOW_UP
+  CALL
+  MEETING
+  WHATSAPP
+}
+
+model ClientInteraction {
+  id        String           @id @default(uuid())
+  clientId  String
+  client    Client           @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  type      InteractionType
+  content   String
+  followUpAt DateTime?
+  createdAt DateTime         @default(now())
+
+  @@index([clientId, createdAt])
+  @@map("client_interactions")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: FIGURINHAS
+// ─────────────────────────────────────────────
+
+model StickerPack {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String
+  createdAt DateTime  @default(now())
+
+  stickers Sticker[]
+
+  @@map("sticker_packs")
+}
+
+model Sticker {
+  id            String      @id @default(uuid())
+  stickerPackId String?
+  stickerPack   StickerPack? @relation(fields: [stickerPackId], references: [id], onDelete: Cascade)
+  mediaAssetId  String
+  mediaAsset    MediaAsset  @relation(fields: [mediaAssetId], references: [id])
+  isAnimated    Boolean     @default(false)
+  hasBgRemoved  Boolean     @default(false)
+  createdAt     DateTime    @default(now())
+
+  @@map("stickers")
+}
+
+// ─────────────────────────────────────────────
+// MÓDULO: AUTOMAÇÕES
+// ─────────────────────────────────────────────
+
+enum AutomationTrigger {
+  CRON
+  EVENT_BASED
+}
+
+enum AutomationRunStatus {
+  SUCCESS
+  FAILED
+}
+
+model AutomationRule {
+  id          String            @id @default(uuid())
+  companyId   String
+  company     Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name        String
+  triggerType AutomationTrigger @default(CRON)
+  cronExpression String?        // ex: "0 7 * * *" (bom dia automático 07:00)
+  actionType  String            // ex: "daily_summary", "finance_summary", "custom_message"
+  config      Json              // parâmetros da ação
+  isActive    Boolean           @default(true)
+  createdAt   DateTime          @default(now())
+
+  runs AutomationRun[]
+
+  @@map("automation_rules")
+}
+
+model AutomationRun {
+  id        String               @id @default(uuid())
+  ruleId    String
+  rule      AutomationRule       @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  status    AutomationRunStatus
+  output    Json?
+  error     String?
+  executedAt DateTime            @default(now())
+
+  @@index([ruleId, executedAt])
+  @@map("automation_runs")
+}

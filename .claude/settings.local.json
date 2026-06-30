@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rm -f s)",
+      "Read(//c/c/Users/davi.silva/Desktop/**)",
+      "Bash(cd \"/c/Users/davi.silva/Desktop/botfig\" && mkdir -p docs apps/api/src/modules apps/api/src/common apps/api/src/infra apps/api/prisma apps/web k8s .github/workflows && ls -la)"
+    ],
+    "additionalDirectories": [
+      "c:\\c\\Users\\davi.silva\\Desktop\\botfig"
+    ]
+  }
+}

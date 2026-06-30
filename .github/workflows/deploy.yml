@@ -1,0 +1,56 @@
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    branches: [main]
+    types: [completed]
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: sa-east-1
+
+      - name: Update kubeconfig (EKS)
+        run: aws eks update-kubeconfig --name whatsapp-ia-cluster --region sa-east-1
+
+      - name: Roll out new image
+        run: |
+          kubectl set image deployment/api api=ghcr.io/${{ github.repository }}-api:${{ github.sha }} -n whatsapp-ia
+          kubectl set image deployment/worker worker=ghcr.io/${{ github.repository }}-api:${{ github.sha }} -n whatsapp-ia
+          kubectl rollout status deployment/api -n whatsapp-ia
+          kubectl rollout status deployment/worker -n whatsapp-ia
+
+      - name: Run database migrations
+        run: |
+          cat <<EOF | kubectl apply -f -
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: migrate-${{ github.run_id }}
+            namespace: whatsapp-ia
+          spec:
+            backoffLimit: 0
+            ttlSecondsAfterFinished: 300
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: migrate
+                    image: ghcr.io/${{ github.repository }}-api:${{ github.sha }}
+                    command: ["npx", "prisma", "migrate", "deploy"]
+                    envFrom:
+                      - configMapRef: { name: api-config }
+                      - secretRef: { name: api-secrets }
+          EOF
+          kubectl wait --for=condition=complete job/migrate-${{ github.run_id }} -n whatsapp-ia --timeout=120s

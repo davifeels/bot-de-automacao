@@ -1,0 +1,13 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+*.log
+coverage/
+.DS_Store
+.vscode/
+.idea/
+*.tsbuildinfo
+apps/api/generated/
+apps/web/.angular/
